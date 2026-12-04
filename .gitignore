@@ -1,2 +1,4 @@
 clickhouse.metabase-driver.jar
 docker-compose.yml
+__pycache__
+.env

@@ -143,4 +143,10 @@ LIMIT 100;
   docker logs <container_name>
   ```
 
+Если у вас огромное колличество логов (1000 за 0.02 сек), то на вашем сервере сделать: 
+```bash
+sudo sysctl -w net.core.rmem_max=33554432
+echo 'net.core.rmem_max=33554432' | sudo tee -a /etc/sysctl.conf
+```
+
 Сервис готов к использованию! 🎉
