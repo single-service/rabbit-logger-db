@@ -60,6 +60,10 @@ COPY --from=clickhouse /docker-entrypoint-initdb.d /docker-entrypoint-initdb.d
 # Копируем init-clickhouse.sh
 COPY clickhouse/init-clickhouse.sh /usr/local/bin/init-clickhouse.sh
 
+# Лимит памяти ClickHouse (config.d применяется при КАЖДОМ старте,
+# независимо от user_initialized.flag) — защита от OOM-killer
+COPY clickhouse/memory.xml /etc/clickhouse-server/config.d/memory.xml
+
 # Делаем скрипт исполняемым
 RUN chmod +x /usr/local/bin/init-clickhouse.sh
 
