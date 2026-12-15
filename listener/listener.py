@@ -7,61 +7,58 @@ import threading
 import time
 
 import socket
-from clickhouse_driver import Client
+import psycopg2
+from psycopg2.extras import execute_values
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # Размер приёмного буфера сокета.
 #
-# По умолчанию ядро даёт ~212 КБ. Пока идёт запись в ClickHouse, из сокета
-# никто не читает, и датаграммы копятся здесь. Когда буфер заполнен, ядро
-# молча отбрасывает новые: UDP не подтверждает доставку, поэтому ни
-# отправитель, ни получатель об этом не узнают - sendto на стороне
-# приложения отдаёт все байты, а запись не доходит. Так терялись логи при
-# всплесках нагрузки: одно приложение на 6 gunicorn-воркеров давало ~2200
-# записей за 10 минут, и часть из них исчезала без следа.
+# По умолчанию ядро даёт ~212 КБ. Пока идёт запись в БД, из сокета никто не
+# читает, и датаграммы копятся здесь. Когда буфер заполнен, ядро молча
+# отбрасывает новые: UDP не подтверждает доставку, поэтому ни отправитель, ни
+# получатель об этом не узнают. Так терялись логи при всплесках нагрузки.
 #
 # 16 МБ держат примерно 10 тысяч типовых записей по 1.5 КБ - запас на время
 # записи пачки. Ядро может выдать меньше, если net.core.rmem_max ниже;
 # фактический размер проверяем после установки и предупреждаем в лог.
 SOCKET_RCVBUF = 16 * 1024 * 1024
 
-# Очередь между приёмом и записью. Ограничена осознанно: если ClickHouse
-# недоступен, память не должна расти до OOM. При переполнении теряем записи,
-# но громко сообщаем об этом - в отличие от прежнего поведения, где потери
-# были незаметны.
+# Очередь между приёмом и записью. Ограничена осознанно: если БД недоступна,
+# память не должна расти до OOM. При переполнении теряем записи, но громко
+# сообщаем об этом.
 QUEUE_MAX_SIZE = 100_000
 
-# Параметры пакетной вставки. ClickHouse рассчитан на пачки: отдельный INSERT
-# на запись создаёт новую парт на диске, а при 22 колонках и
-# min_bytes_for_wide_part=0 в схеме - по файлу на колонку. Поэтому вставка по
-# одной записи была на порядок медленнее и всё это время держала приём
-# закрытым.
+# Параметры пакетной вставки. Postgres на пачке через execute_values на порядки
+# быстрее, чем по одной строке (один round-trip и один разбор запроса).
 BATCH_MAX_ROWS = 500
 BATCH_MAX_DELAY = 1.0
 
-# Печатать каждое принятое сообщение целиком (прежнее поведение). Логи с
-# номенклатурой - это килобайты на запись, при включённом режиме они
-# замедляют приём и забивают stdout, у которого в supervisord отключена
-# ротация. По умолчанию выключено; включается переменной окружения для
-# отладки.
+# Печатать каждое принятое сообщение целиком (для отладки). По умолчанию
+# выключено: логи с номенклатурой — килобайты на запись, забивают stdout.
 LOG_EVERY_MESSAGE = os.environ.get("LOG_EVERY_MESSAGE", "").lower() in ("1", "true", "yes")
 
-LOGS_INSERT_SQL = """
-    INSERT INTO rabbit_logger.logs (
-        uuid, created_dt, pathname, funcName, lineno, message, exc_text,
-        created, filename, levelname, levelno, module, msecs, msg,
-        name, process, processName, relativeCreated, stack_info,
-        thread, threadName, server_name
-    ) VALUES
-"""
+# Колонки в порядке вставки. "funcName"/"processName"/"relativeCreated"/
+# "threadName" в Postgres пишем с кавычками, т.к. есть заглавные буквы.
+LOGS_COLUMNS = (
+    'uuid', 'created_dt', 'pathname', '"funcName"', 'lineno', 'message', 'exc_text',
+    'created', 'filename', 'levelname', 'levelno', 'module', 'msecs', 'msg',
+    'name', 'process', '"processName"', '"relativeCreated"', 'stack_info',
+    'thread', '"threadName"', 'server_name',
+)
+LOGS_INSERT_SQL = (
+    f'INSERT INTO rabbit_logger.logs ({", ".join(LOGS_COLUMNS)}) VALUES %s '
+    'ON CONFLICT DO NOTHING'
+)
 
-APM_INSERT_SQL = """
-    INSERT INTO rabbit_logger.apm (
-        uuid, func_path, func_name, exec_time,
-        cpu_used, ram_used, created_dt, server_name
-    ) VALUES
-"""
+APM_COLUMNS = (
+    'uuid', 'func_path', 'func_name', 'exec_time',
+    'cpu_used', 'ram_used', 'created_dt', 'server_name',
+)
+APM_INSERT_SQL = (
+    f'INSERT INTO rabbit_logger.apm ({", ".join(APM_COLUMNS)}) VALUES %s '
+    'ON CONFLICT DO NOTHING'
+)
 
 
 def parse_created_dt(value):
@@ -70,8 +67,6 @@ def parse_created_dt(value):
     Отправитель формирует его через strftime('%Y-%m-%d %H:%M:%S.%f'), но
     принимаем и вариант без миллисекунд. Если значения нет или оно нечитаемо,
     берём текущее время: лучше запись со сдвинутым временем, чем потерянная.
-    Раньше отсутствующий created_dt ронял обработку на `'.' in None`, и
-    датаграмма терялась целиком.
     """
     if not value:
         return datetime.now()
@@ -85,19 +80,18 @@ def parse_created_dt(value):
 
 
 class UDPListener:
-    """Принимает логи по UDP и пишет их в ClickHouse пачками.
+    """Принимает логи по UDP и пишет их в PostgreSQL пачками.
 
-    Приём и запись разделены по потокам: приёмник только читает сокет и
-    кладёт разобранные сообщения в очередь, писатель набирает пачку и
-    вставляет её одним запросом. Раньше это был один цикл, и на время
-    INSERT'а приём останавливался - датаграммы терялись в переполненном
-    буфере ядра.
+    Приём и запись разделены по потокам: приёмник только читает сокет и кладёт
+    разобранные сообщения в очередь, писатель набирает пачку и вставляет её
+    одним execute_values. Раньше это был один цикл, и на время INSERT'а приём
+    останавливался — датаграммы терялись в переполненном буфере ядра.
     """
 
-    def __init__(self, udp_host, udp_port, clickhouse_config):
+    def __init__(self, udp_host, udp_port, pg_config):
         self.udp_host = udp_host
         self.udp_port = udp_port
-        self.clickhouse_config = clickhouse_config
+        self.pg_config = pg_config
 
         self.queue = queue.Queue(maxsize=QUEUE_MAX_SIZE)
         self.received = 0
@@ -115,8 +109,6 @@ class UDPListener:
             f"приёмный буфер: {actual_rcvbuf} байт, пачка до {BATCH_MAX_ROWS} записей "
             f"или {BATCH_MAX_DELAY} с"
         )
-        # Ядро удваивает запрошенное значение (учитывает служебные расходы),
-        # поэтому сравниваем с ним, а не с SOCKET_RCVBUF напрямую.
         if actual_rcvbuf < SOCKET_RCVBUF:
             logging.warning(
                 f"Ядро выдало приёмный буфер меньше запрошенного: {actual_rcvbuf} < {SOCKET_RCVBUF}. "
@@ -124,16 +116,16 @@ class UDPListener:
             )
 
     def listen(self):
-        threading.Thread(target=self._write_loop, name="clickhouse-writer", daemon=True).start()
+        threading.Thread(target=self._write_loop, name="pg-writer", daemon=True).start()
         threading.Thread(target=self._stats_loop, name="stats", daemon=True).start()
         self._receive_loop()
 
     def _receive_loop(self):
-        """Только принимает и разбирает JSON - ничего блокирующего."""
+        """Только принимает и разбирает JSON — ничего блокирующего."""
         while True:
             try:
-                # 65535 - максимум, который может прийти одной датаграммой
-                # (фактический предел полезной нагрузки UDP - 65507 байт).
+                # 65535 — максимум одной датаграммой (предел полезной нагрузки
+                # UDP — 65507 байт).
                 data, addr = self.sock.recvfrom(65535)
             except Exception as e:
                 logging.error(f"Ошибка чтения из сокета: {e}")
@@ -145,8 +137,6 @@ class UDPListener:
                 message = json.loads(data.decode("utf-8"))
             except Exception as e:
                 self.unparsed += 1
-                # Показываем начало датаграммы: по нему видно, от кого она и
-                # на чём сломалась (обрезанный JSON, чужой формат, мусор).
                 logging.error(
                     f"Не удалось разобрать датаграмму от {addr} ({len(data)} байт): "
                     f"{type(e).__name__}: {e}; начало: {data[:200]!r}"
@@ -160,46 +150,60 @@ class UDPListener:
                 self.queue.put_nowait(message)
             except queue.Full:
                 self.dropped += 1
-                # Не на каждую запись, иначе лог превратится в поток однотипных
-                # строк именно тогда, когда система и так перегружена.
                 if self.dropped % 100 == 1:
                     logging.error(
                         f"Очередь переполнена ({QUEUE_MAX_SIZE}), запись отброшена. "
                         f"Всего отброшено: {self.dropped}. "
-                        f"Вероятно, ClickHouse не успевает или недоступен."
+                        f"Вероятно, PostgreSQL не успевает или недоступен."
                     )
 
+    def _connect(self):
+        """Создаёт подключение к Postgres с автокоммитом (вставки идемпотентны)."""
+        conn = psycopg2.connect(**self.pg_config)
+        conn.autocommit = True
+        return conn
+
     def _write_loop(self):
-        """Набирает пачку и вставляет её одним запросом."""
-        client = Client(**self.clickhouse_config)
+        """Набирает пачку и вставляет её одним запросом. При разрыве —
+        переподключается, пачку возвращает в очередь не пытаемся (теряем её, но
+        громко логируем), чтобы не зациклиться на ядовитой записи."""
+        conn = None
         while True:
             batch = self._collect_batch()
             if not batch:
                 continue
 
-            # APM и логи идут в разные таблицы, различаются по наличию
-            # exec_time - как и в прежней версии.
+            # APM и логи идут в разные таблицы, различаются по наличию exec_time.
             logs = [m for m in batch if "exec_time" not in m]
             apm = [m for m in batch if "exec_time" in m]
 
-            if logs:
-                self._insert(client, LOGS_INSERT_SQL, [self._log_row(m) for m in logs], "logs")
-            if apm:
-                self._insert(client, APM_INSERT_SQL, [self._apm_row(m) for m in apm], "apm")
+            try:
+                if conn is None or conn.closed:
+                    conn = self._connect()
+                if logs:
+                    self._insert(conn, LOGS_INSERT_SQL,
+                                 [self._log_row(m) for m in logs], "logs")
+                if apm:
+                    self._insert(conn, APM_INSERT_SQL,
+                                 [self._apm_row(m) for m in apm], "apm")
+            except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
+                logging.error(f"Потеряно соединение с PostgreSQL: {type(e).__name__}: {e}")
+                try:
+                    if conn is not None:
+                        conn.close()
+                except Exception:
+                    pass
+                conn = None
+                time.sleep(1)
 
     def _collect_batch(self):
-        """Собирает до BATCH_MAX_ROWS записей, ожидая не дольше BATCH_MAX_DELAY.
-
-        Ограничение по времени нужно, чтобы при редком трафике записи не
-        лежали в очереди в ожидании полной пачки.
-        """
+        """Собирает до BATCH_MAX_ROWS записей, ожидая не дольше BATCH_MAX_DELAY."""
         batch = []
         try:
             batch.append(self.queue.get(timeout=BATCH_MAX_DELAY))
         except queue.Empty:
             return batch
 
-        # Остаток пачки добираем без ожидания: всё, что уже пришло.
         while len(batch) < BATCH_MAX_ROWS:
             try:
                 batch.append(self.queue.get_nowait())
@@ -207,19 +211,52 @@ class UDPListener:
                 break
         return batch
 
-    def _insert(self, client, sql, rows, table):
+    def _insert(self, conn, sql, rows, table):
         try:
-            client.execute(sql, rows)
+            with conn.cursor() as cur:
+                execute_values(cur, sql, rows)
             self.written += len(rows)
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            # Разрыв соединения пробрасываем наверх — там переподключение.
+            raise
+        except psycopg2.Error as e:
+            # Нет партиции под дату строки (created_dt вне вчера/сегодня/завтра)
+            # -> SQLSTATE 23514 check_violation "no partition of relation ... found".
+            # На него досоздаём партиции и пробуем ещё раз; прочие ошибки — ниже.
+            if getattr(e, "pgcode", None) == "23514":
+                conn.rollback()
+                logging.warning(f"Нет партиции для {table}, досоздаю: {e}")
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT rabbit_logger.ensure_partitions()")
+                    with conn.cursor() as cur:
+                        execute_values(cur, sql, rows)
+                    self.written += len(rows)
+                except Exception as e2:
+                    logging.error(
+                        f"Не удалось вставить {len(rows)} записей в {table} после досоздания партиций: "
+                        f"{type(e2).__name__}: {e2}"
+                    )
+            else:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                logging.error(
+                    f"Не удалось вставить {len(rows)} записей в {table}: {type(e).__name__}: {e}"
+                )
         except Exception as e:
-            # Пачку теряем, но процесс продолжает работать: иначе одна
-            # проблемная запись остановила бы приём всех остальных.
+            # Пачку теряем, но процесс продолжает работать.
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             logging.error(
                 f"Не удалось вставить {len(rows)} записей в {table}: {type(e).__name__}: {e}"
             )
 
     def _stats_loop(self):
-        """Раз в минуту печатает счётчики - по ним сразу видно, есть ли потери."""
+        """Раз в минуту печатает счётчики — по ним сразу видно, есть ли потери."""
         while True:
             time.sleep(60)
             logging.info(
@@ -273,16 +310,16 @@ if __name__ == "__main__":
     UDP_HOST = "0.0.0.0"
     UDP_PORT = 9999
 
-    CLICKHOUSE_USER = os.environ.get("CLICKHOUSE_USER", "default")
-    CLICKHOUSE_PASSWORD = os.environ.get("CLICKHOUSE_PASSWORD", "")
-
-    CLICKHOUSE_CONFIG = {
-        "host": "localhost",
-        "port": 9000,
-        "user": CLICKHOUSE_USER,
-        "password": CLICKHOUSE_PASSWORD,
-        "database": "rabbit_logger",
+    PG_CONFIG = {
+        "host": os.environ.get("POSTGRES_HOST", "localhost"),
+        "port": int(os.environ.get("POSTGRES_PORT", 5432)),
+        "user": os.environ.get("POSTGRES_USER", "qrm"),
+        "password": os.environ.get("POSTGRES_PASSWORD", ""),
+        "dbname": os.environ.get("POSTGRES_DB", "rabbit_logger"),
+        # Приложение переживает рестарт БД: короткий connect_timeout, чтобы
+        # писатель быстро узнавал о недоступности и уходил в переподключение.
+        "connect_timeout": 5,
     }
 
-    listener = UDPListener(UDP_HOST, UDP_PORT, CLICKHOUSE_CONFIG)
+    listener = UDPListener(UDP_HOST, UDP_PORT, PG_CONFIG)
     listener.listen()

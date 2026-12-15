@@ -1,2 +1,6 @@
-pika==1.3.2
-clickhouse-driver==0.2.9
+# В Docker-образе зависимость ставится системным пакетом apt (python3-psycopg2),
+# а не через pip — в минимальном образе postgres нет рабочего setuptools, и
+# сборка psycopg2 из исходников падает. Этот файл оставлен для справки и для
+# локального запуска listener'а вне контейнера:
+#   pip install -r listener/requirements.txt
+psycopg2-binary==2.9.9

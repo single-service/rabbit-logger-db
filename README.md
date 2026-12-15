@@ -1,152 +1,134 @@
 
-Rabbit Logger Service
-=====================
+Rabbit Logger Service (PostgreSQL)
+==================================
 
-Rabbit Logger Service — это универсальный сервис для хранения и обработки данных логов и метрик производительности. 
-Он включает интеграцию с ClickHouse для хранения данных, RabbitMQ для обработки сообщений, и может быть дополнительно 
-подключен к Metabase для визуализации логов и метрик.
+Сервис хранения и обработки логов и метрик производительности (APM). Приложения
+шлют записи по **UDP** (JSON), встроенный listener пачками пишет их в
+**PostgreSQL**. Данные удобно визуализировать в Metabase.
 
-Описание сервиса
-----------------
-- RabbitMQ: Обрабатывает очереди `logs` и `apm`, принимая сообщения и записывая их в ClickHouse.
-- ClickHouse: Быстрое хранилище данных для логов и метрик.
-- Metabase: Используется для визуализации данных, таких как логи и метрики производительности (опционально, может быть заменено вашим собственным фронтендом).
+> Раньше хранилищем был ClickHouse. Перешли на PostgreSQL: таблицы
+> партиционированы по суткам, ретеншен — через встроенный планировщик
+> **pg_cron** (мгновенный DROP старых партиций, без bloat), а по тексту
+> сообщения есть полноценный поиск подстроки (GIN + pg_trgm).
 
-Запуск с помощью Docker Compose
--------------------------------
-Пример `docker-compose.yml` приведен ниже:
+Архитектура контейнера
+----------------------
+Один образ, внутри под supervisord:
+- **postgres** — PostgreSQL 16 + расширения `pg_cron`, `pg_trgm`;
+- **listener** — UDP-сервер (порт 9999), принимает JSON и пишет в БД пачками.
 
-```
-version: "3.8"
+Схема и индексы
+---------------
+Схема `rabbit_logger`, таблицы `logs` и `apm`, обе `PARTITION BY RANGE (created_dt)`
+по суткам (партиция `logs_YYYYMMDD`). Индексы заведены на родительской таблице
+(наследуются всеми партициями):
+- `created_dt` — **BRIN** (крошечный, данные пишутся по времени; быстрый фильтр
+  по дате для Metabase и ретеншена);
+- `logs.message` — **GIN + pg_trgm** (поиск подстроки: `message ILIKE '%...%'`).
 
-services:
-  rabbit-logger:
-    build: .
-    ports:
-      - "8123:8123"     # ClickHouse HTTP-interface
-      - "9000:9000"     # ClickHouse TCP-interface
-      - "5672:5672"     # RabbitMQ AMQP
-      - "9999:9999/udp" # UDP
-    environment:
-      - CLICKHOUSE_USER=clickhouse-user
-      - CLICKHOUSE_PASSWORD=secret-password
-      - LOG_RETENTION_DAYS=30
-      - APM_RETENTION_DAYS=30
-    volumes:
-      - clickhouse_data:/var/lib/clickhouse
+Больше ничего не индексируется — при большом потоке записей лишние индексы
+дорого стоят на вставке и по месту.
 
-volumes:
-  clickhouse_data:
-```
+Ретеншен (pg_cron)
+------------------
+В БД заведены три задания pg_cron:
+- `rl_ensure_partitions` (ежечасно) — создаёт партиции на сегодня/завтра;
+- `rl_drop_logs` (03:10) — дропает партиции `logs` старше `LOG_RETENTION_DAYS`;
+- `rl_drop_apm` (03:15) — дропает партиции `apm` старше `APM_RETENTION_DAYS`.
+
+Посмотреть задания: `SELECT jobname, schedule, command FROM cron.job;`
 
 Переменные окружения
----------------------
-### Rabbit-logger
-- CLICKHOUSE_USER: Имя пользователя для ClickHouse.
-- CLICKHOUSE_PASSWORD: Пароль для пользователя ClickHouse.
-- LOG_RETENTION_DAYS: Число дней для хранения логов (по умолчанию 30).
-- APM_RETENTION_DAYS: Число дней для хранения метрик (по умолчанию 30).
+--------------------
+- `POSTGRES_USER` — пользователь БД (по умолчанию `qrm`).
+- `POSTGRES_PASSWORD` — пароль.
+- `POSTGRES_DB` — имя БД (по умолчанию `rabbit_logger`).
+- `LOG_RETENTION_DAYS` — сколько суток хранить логи (по умолчанию 14).
+- `APM_RETENTION_DAYS` — сколько суток хранить APM (по умолчанию 7).
+- `LOG_EVERY_MESSAGE` — `1` чтобы печатать каждое принятое сообщение (отладка).
 
-Также вы можете добавить визуальное отображение для ваших логов и apm, добавив в docker-compose.yml:
----------------------
+Сборка и публикация
+-------------------
+```bash
+./build.sh       # читает .env (IMAGE_VERSION), собирает и пушит образ
 ```
-  db:
-    image: postgres
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    environment:
-      - POSTGRES_HOST=db
-      - POSTGRES_PORT=5432
-      - POSTGRES_DB=postgres
-      - POSTGRES_USER=debug
-      - POSTGRES_PASSWORD=debug
-    ports:
-      - "5434:5432"
 
-  metabase:
-    image: metabase/metabase:latest
+Пример docker-compose
+---------------------
+```yaml
+services:
+  rabbit-logger:
+    image: singleservice/rabbit-logger:2.0.0
     restart: always
-    environment:
-      - MB_DB_TYPE=postgres
-      - MB_DB_DBNAME=postgres
-      - MB_DB_PORT=5432
-      - MB_DB_USER=debug
-      - MB_DB_PASS=debug
-      - MB_DB_HOST=db
-    volumes:
-      - ./clickhouse.metabase-driver.jar:/plugins/clickhouse.metabase-driver.jar
     ports:
-      - 3000:3000
-    depends_on:
-      - db
+      - "9999:9999/udp"   # UDP-приём логов
+      - "5433:5432"       # PostgreSQL (для Metabase / миграции)
+    environment:
+      - POSTGRES_USER=qrm
+      - POSTGRES_PASSWORD=secret
+      - POSTGRES_DB=rabbit_logger
+      - LOG_RETENTION_DAYS=14
+      - APM_RETENTION_DAYS=7
+    volumes:
+      - pg_logger_data:/var/lib/postgresql/data
 
 volumes:
-  postgres_data:
+  pg_logger_data:
 ```
----------------------
 
-### PostgreSQL (для Metabase)
-- POSTGRES_HOST: Хост базы данных PostgreSQL.
-- POSTGRES_PORT: Порт PostgreSQL (по умолчанию 5432).
-- POSTGRES_DB: Имя базы данных.
-- POSTGRES_USER: Имя пользователя базы данных.
-- POSTGRES_PASSWORD: Пароль для PostgreSQL.
+Metabase подключается к этой же БД: тип **PostgreSQL**, host `rabbit-logger`
+(или проброшенный порт), порт `5432`, база `rabbit_logger`, логин/пароль из env.
+Отдельный jar-драйвер, как для ClickHouse, больше не нужен.
 
-### Metabase
-- MB_DB_TYPE: Тип базы данных для хранения конфигурации Metabase (PostgreSQL).
-- MB_DB_DBNAME: Имя базы данных для Metabase.
-- MB_DB_PORT: Порт базы данных Metabase.
-- MB_DB_USER: Имя пользователя для Metabase.
-- MB_DB_PASS: Пароль для Metabase.
-- MB_DB_HOST: Хост базы данных Metabase.
+Миграция данных со старого ClickHouse
+-------------------------------------
+Переносит последние `MIGRATE_DAYS` суток (по умолчанию 30) из старого
+ClickHouse-контейнера в новый Postgres. Оба контейнера должны быть подняты,
+их порты проброшены наружу (старый CH — TCP `9000`, новый PG — `5432`).
 
-Использование
--------------
-1. Запуск Rabbit Logger:
-   ```bash
-   docker-compose up -d
-   ```
+```bash
+pip install -r migrate/requirements.txt
 
-2. Подключение Metabase:
-   - Перейдите в Metabase через `http://localhost:3000`.
-   - Подключите базу ClickHouse (укажите HTTP-порт ClickHouse: `8123`, host: `rabbit-logger`, логин и пароль, который вы указали в ClickHouse environment).
+CH_HOST=127.0.0.1 CH_PORT=9003 CH_USER=qrm CH_PASSWORD=<ch_pass> \
+PG_HOST=127.0.0.1 PG_PORT=5433 PG_USER=qrm PG_PASSWORD=<pg_pass> PG_DB=rabbit_logger \
+MIGRATE_DAYS=30 \
+python3 migrate/migrate_ch_to_pg.py
+```
 
-3. Визуализация логов:
-   Используйте Metabase для построения графиков и визуализации данных из ClickHouse. Вы также можете разработать свой фронтенд, если Metabase не подходит.
+Вставка идемпотентна (`ON CONFLICT DO NOTHING` по `(uuid, created_dt)`), так что
+скрипт можно перезапускать безопасно.
 
-4. Очистка данных:
-   Логи и метрики старше указанного периода (например, `LOG_RETENTION_DAYS=30`) автоматически удаляются с помощью запущенного в контейнере cron-задания.
-
-Настройка своего фронтенда
---------------------------
-Если вы предпочитаете использовать собственное приложение вместо Metabase:
-- Подключитесь к ClickHouse через его HTTP- или TCP-интерфейсы.
-- Используйте API ClickHouse для выполнения SQL-запросов и извлечения данных.
-
-Пример SQL-запроса для получения последних 100 записей из логов:
+Пример SQL
+----------
 ```sql
-SELECT * 
-FROM rabbit_logger.logs
+-- Последние записи (всегда с фильтром по дате — дешёвый BRIN):
+SELECT * FROM rabbit_logger.logs
+WHERE created_dt >= now() - interval '1 day'
+ORDER BY created_dt DESC
+LIMIT 100;
+
+-- Поиск по тексту сообщения (использует GIN + pg_trgm):
+SELECT * FROM rabbit_logger.logs
+WHERE created_dt >= now() - interval '7 day'
+  AND message ILIKE '%timeout%'
 ORDER BY created_dt DESC
 LIMIT 100;
 ```
 
-Полезные команды
------------------
-- Проверить состояние контейнеров:
-  ```bash
-  docker-compose ps
-  ```
-
-- Проверить логи:
-  ```bash
-  docker logs <container_name>
-  ```
-
-Если у вас огромное колличество логов (1000 за 0.02 сек), то на вашем сервере сделать: 
+Большой поток логов
+-------------------
+Если логов очень много (тысячи в секунду), поднимите приёмный буфер UDP на
+сервере, иначе ядро начнёт молча терять датаграммы:
 ```bash
 sudo sysctl -w net.core.rmem_max=33554432
 echo 'net.core.rmem_max=33554432' | sudo tee -a /etc/sysctl.conf
 ```
 
-Сервис готов к использованию! 🎉
+Полезные команды
+----------------
+```bash
+docker compose ps
+docker compose logs <service>
+# зайти в psql внутри контейнера:
+docker compose exec rabbit-logger psql -U qrm -d rabbit_logger
+```
