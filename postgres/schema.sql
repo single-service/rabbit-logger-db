@@ -7,9 +7,15 @@
 --     DELETE на миллионах строк). Этим занимается pg_cron (см. cron.sql).
 --   * Минимум индексов (у таблиц много записей, каждый индекс = цена на запись
 --     и место на диске):
---       - created_dt: BRIN. Данные пишутся по возрастанию времени, поэтому BRIN
---         крошечный (десятки КБ на партицию) и быстро отсекает по диапазону дат
---         — именно то, что нужно Metabase (фильтр по дате) и ретеншену.
+--       - created_dt: BTREE (created_dt DESC). Данные пишутся по возрастанию
+--         времени, поэтому вставка в btree дешёвая (всегда в "конец" индекса).
+--         Btree нужен, потому что типовой запрос Metabase/просмотр логов —
+--         ORDER BY created_dt DESC LIMIT N. Btree по DESC отдаёт его чтением
+--         индекса с конца, без сортировки и без Seq Scan по всем партициям.
+--         (BRIN здесь не годится: он хорош для WHERE по диапазону, но НЕ умеет
+--         отдавать отсортированный результат, поэтому ORDER BY ... DESC LIMIT на
+--         нём делает Seq Scan + сортировку всех ~60 млн строк — это были те
+--         самые 30-секундные запросы.)
 --       - logs.message: GIN + pg_trgm. Единственный "тяжёлый" индекс, осознанно:
 --         нужен поиск подстроки по тексту сообщения (ILIKE '%...%').
 --     Больше ничего не индексируем (uuid, levelname, server_name и пр.).
@@ -75,13 +81,14 @@ CREATE TABLE IF NOT EXISTS rabbit_logger.apm
 
 -- ============================================================
 -- Индексы объявляем на РОДИТЕЛЬСКОЙ таблице — Postgres автоматически заводит их
--- на каждой существующей и будущей партиции. BRIN по created_dt + GIN по message.
+-- на каждой существующей и будущей партиции. BTREE по created_dt DESC
+-- (быстрый ORDER BY ... DESC LIMIT и фильтр по дате) + GIN по message.
 -- ============================================================
-CREATE INDEX IF NOT EXISTS logs_created_dt_brin
-    ON rabbit_logger.logs USING brin (created_dt);
+CREATE INDEX IF NOT EXISTS logs_created_dt_btree
+    ON rabbit_logger.logs USING btree (created_dt DESC);
 
 CREATE INDEX IF NOT EXISTS logs_message_trgm
     ON rabbit_logger.logs USING gin (message gin_trgm_ops);
 
-CREATE INDEX IF NOT EXISTS apm_created_dt_brin
-    ON rabbit_logger.apm USING brin (created_dt);
+CREATE INDEX IF NOT EXISTS apm_created_dt_btree
+    ON rabbit_logger.apm USING btree (created_dt DESC);
